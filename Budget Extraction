@@ -1,0 +1,625 @@
+Script for Extraction of budget in CSS
+
+const CONFIG = {
+    sourceSheetName: "Cost Model",
+    destinationSheetName: "Budget-site Test",
+
+    excludedSourceSheets: [
+        "Budget-site",
+        "Budget-site Test",
+        "Budget-summary"
+    ],
+
+    headerRowIndex: 4, // Excel row 5 in Cost Model
+    firstDataRowIndex: 5, // Excel row 6 in Cost Model
+
+    contractYears: 5
+};
+
+type CellValue = string | number | boolean;
+
+const OUTPUT_HEADERS: string[] = [
+    "Index",
+    "Site",
+    "Labor Classification",
+    "FTEs",
+    "Bare Wage",
+    "Productive Hourly Rate",
+    "Consumables & Materials",
+    "ODC",
+    "Transition",
+    "Equipment",
+    "Bare Salary",
+    "Loaded Salary",
+    "OT Hours",
+    "OT Wage",
+    "OT Cost",
+    "Project Overhead",
+    "G&A",
+    "Profit",
+    "General Liability",
+    "Total Bare Cost",
+    "Total Commercial Cost",
+    "Total Transtion 5 Contract Year",
+    "Total Equipment 5 Contract Year"
+];
+
+const COST_MODEL_COLS = {
+    index: 0, // A
+    site: 3, // D / Site ID
+
+    consumables: 125, // DV
+    odc: 126, // DW
+    equipment: 127, // DX
+    transitionFiveYear: 128, // DY
+    transitionAmortized: 129, // DZ
+
+    projectOverhead: 132, // EC
+    totalBareCost: 133, // ED
+    ga: 134, // EE
+    profit: 135, // EF
+    generalLiability: 136 // EG
+};
+
+const LABOR_BLOCKS = [
+    {
+        outputName: "Custodians",
+        fte: 51, // AZ
+        wage: 48, // AW
+        productiveHourlyRate: 52, // BA
+        loadedSalary: 53, // BB
+        otHours: 54, // BC
+        otCost: 55, // BD
+        totalLaborCost: 56, // BE
+        receivesSiteLevelCosts: true
+    },
+    {
+        outputName: "Floor Tech",
+        fte: 72, // BU
+        wage: 69, // BR
+        productiveHourlyRate: 73, // BV
+        loadedSalary: 74, // BW
+        receivesSiteLevelCosts: false
+    },
+    {
+        outputName: "Day Porters",
+        fte: 93, // CP
+        wage: 90, // CM
+        productiveHourlyRate: 94, // CQ
+        loadedSalary: 95, // CR
+        receivesSiteLevelCosts: false
+    },
+    {
+        outputName: "GMP",
+        fte: 84, // CG
+        wage: 81, // CD
+        productiveHourlyRate: 85, // CH
+        loadedSalary: 86, // CI
+        receivesSiteLevelCosts: false
+    },
+    {
+        outputName: "Leads",
+        fte: 110, // DG
+        wage: 107, // DD
+        productiveHourlyRate: 111, // DH
+        loadedSalary: 112, // DI
+        receivesSiteLevelCosts: false
+    },
+    {
+        outputName: "Custodial Manager",
+        fte: 119, // DP
+        wage: 116, // DM
+        productiveHourlyRate: 120, // DQ
+        loadedSalary: 121, // DR
+        receivesSiteLevelCosts: false
+    }
+];
+
+function main(workbook: ExcelScript.Workbook) {
+    const sourceSheet = getRequiredSheet(workbook, CONFIG.sourceSheetName);
+    const destinationSheet = getOrCreateSheet(workbook, CONFIG.destinationSheetName);
+
+    // Highlight Budget-site Test sheet tab yellow.
+    destinationSheet.setTabColor("#FFFF00");
+
+    if (CONFIG.excludedSourceSheets.includes(sourceSheet.getName())) {
+        throw new Error(`Source sheet is excluded from extraction: ${sourceSheet.getName()}`);
+    }
+
+    clearSheet(destinationSheet);
+
+    const usedRange = sourceSheet.getUsedRange();
+
+    if (!usedRange) {
+        throw new Error(`Source sheet has no used range: ${CONFIG.sourceSheetName}`);
+    }
+
+    const sourceValues = usedRange.getValues();
+    const outputRows = buildBudgetSiteRows(sourceValues);
+
+    destinationSheet
+        .getRangeByIndexes(1, 0, 1, OUTPUT_HEADERS.length)
+        .setValues([OUTPUT_HEADERS]);
+
+    if (outputRows.length > 0) {
+        destinationSheet
+            .getRangeByIndexes(2, 0, outputRows.length, OUTPUT_HEADERS.length)
+            .setValues(outputRows);
+    }
+
+    const totalRow = buildTotalRow(outputRows);
+
+    const totalRowIndex = 2 + outputRows.length + 2;
+
+    destinationSheet
+        .getRangeByIndexes(totalRowIndex, 0, 1, OUTPUT_HEADERS.length)
+        .setValues([totalRow]);
+
+    applyOutputFormatting(destinationSheet, outputRows.length, totalRowIndex);
+
+    console.log(`Budget-site Test extraction complete. Rows created: ${outputRows.length}`);
+}
+
+function buildBudgetSiteRows(sourceValues: (string | number | boolean)[][]): CellValue[][] {
+    const outputRows: CellValue[][] = [];
+
+    for (let r = CONFIG.firstDataRowIndex; r < sourceValues.length; r++) {
+        const sourceRow = sourceValues[r];
+
+        const index = sanitizeCell(sourceRow[COST_MODEL_COLS.index]);
+        const site = sanitizeCell(sourceRow[COST_MODEL_COLS.site]);
+
+        if (index === "" || site === "") {
+            continue;
+        }
+
+        LABOR_BLOCKS.forEach(block => {
+            const fte = toNumber(sourceRow[block.fte]);
+            const bareWage = toNumber(sourceRow[block.wage]);
+            const productiveHourlyRate = toNumber(sourceRow[block.productiveHourlyRate]);
+            const loadedSalary = toNumber(sourceRow[block.loadedSalary]);
+            const bareSalary = fte * 2080 * bareWage;
+
+            let consumables = 0;
+            let odc = 0;
+            let transition = 0;
+            let equipment = 0;
+            let otHours = 0;
+            let otWage = 0;
+            let otCost = 0;
+            let projectOverhead = 0;
+            let ga = 0;
+            let profit = 0;
+            let generalLiability = 0;
+            let totalBareCost = loadedSalary;
+            let totalCommercialCost = loadedSalary;
+            let totalTransitionFiveYear = 0;
+            let totalEquipmentFiveYear = 0;
+
+            if (block.receivesSiteLevelCosts) {
+                consumables = toNumber(sourceRow[COST_MODEL_COLS.consumables]);
+                odc = toNumber(sourceRow[COST_MODEL_COLS.odc]);
+                transition = toNumber(sourceRow[COST_MODEL_COLS.transitionAmortized]);
+                equipment = toNumber(sourceRow[COST_MODEL_COLS.equipment]);
+
+                otHours = toNumber(sourceRow[block.otHours ?? 0]);
+                otWage = otHours === 0 ? 0 : bareWage * 1.5;
+                otCost = toNumber(sourceRow[block.otCost ?? 0]);
+
+                projectOverhead = toNumber(sourceRow[COST_MODEL_COLS.projectOverhead]);
+                ga = toNumber(sourceRow[COST_MODEL_COLS.ga]);
+                profit = toNumber(sourceRow[COST_MODEL_COLS.profit]);
+                generalLiability = toNumber(sourceRow[COST_MODEL_COLS.generalLiability]);
+
+                totalBareCost =
+                    loadedSalary +
+                    otCost +
+                    consumables +
+                    odc +
+                    transition +
+                    equipment +
+                    projectOverhead;
+
+                totalCommercialCost =
+                    totalBareCost +
+                    ga +
+                    profit +
+                    generalLiability;
+
+                totalTransitionFiveYear = toNumber(sourceRow[COST_MODEL_COLS.transitionFiveYear]);
+                totalEquipmentFiveYear = equipment * CONFIG.contractYears;
+            }
+
+            outputRows.push([
+                index,
+                site,
+                block.outputName,
+                fte,
+                bareWage,
+                productiveHourlyRate,
+                consumables,
+                odc,
+                transition,
+                equipment,
+                bareSalary,
+                loadedSalary,
+                otHours,
+                otWage,
+                otCost,
+                projectOverhead,
+                ga,
+                profit,
+                generalLiability,
+                totalBareCost,
+                totalCommercialCost,
+                totalTransitionFiveYear,
+                totalEquipmentFiveYear
+            ]);
+        });
+    }
+
+    return outputRows;
+}
+
+function buildTotalRow(outputRows: CellValue[][]): CellValue[] {
+    const totalRow: CellValue[] = [
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Total:"
+    ];
+
+    for (let c = 6; c < OUTPUT_HEADERS.length; c++) {
+        // Leave total columns M and N blank.
+        // M = index 12, N = index 13.
+        if (c === 12 || c === 13) {
+            totalRow.push("");
+            continue;
+        }
+
+        let total = 0;
+
+        outputRows.forEach(row => {
+            total += toNumber(row[c]);
+        });
+
+        totalRow.push(total);
+    }
+
+    return totalRow;
+}
+
+function getRequiredSheet(
+    workbook: ExcelScript.Workbook,
+    sheetName: string
+): ExcelScript.Worksheet {
+    const sheet = workbook.getWorksheet(sheetName);
+
+    if (!sheet) {
+        throw new Error(`Missing required sheet: ${sheetName}`);
+    }
+
+    return sheet;
+}
+
+function getOrCreateSheet(
+    workbook: ExcelScript.Workbook,
+    sheetName: string
+): ExcelScript.Worksheet {
+    const existingSheet = workbook.getWorksheet(sheetName);
+
+    if (existingSheet) {
+        return existingSheet;
+    }
+
+    return workbook.addWorksheet(sheetName);
+}
+
+function clearSheet(sheet: ExcelScript.Worksheet) {
+    const usedRange = sheet.getUsedRange();
+
+    if (usedRange) {
+        usedRange.clear(ExcelScript.ClearApplyTo.all);
+    }
+}
+
+function sanitizeCell(value: string | number | boolean): CellValue | "" {
+    if (value === null || value === undefined) {
+        return "";
+    }
+
+    if (typeof value === "string") {
+        const trimmed = value.trim();
+
+        const excelErrors = [
+            "#N/A",
+            "#VALUE!",
+            "#REF!",
+            "#DIV/0!",
+            "#NAME?",
+            "#NUM!",
+            "#NULL!",
+            "#SPILL!",
+            "#CALC!"
+        ];
+
+        if (excelErrors.includes(trimmed)) {
+            return "";
+        }
+
+        return trimmed;
+    }
+
+    return value;
+}
+
+function toNumber(value: string | number | boolean): number {
+    const cleaned = sanitizeCell(value);
+
+    if (cleaned === "") {
+        return 0;
+    }
+
+    if (typeof cleaned === "number") {
+        return cleaned;
+    }
+
+    if (typeof cleaned === "boolean") {
+        return cleaned ? 1 : 0;
+    }
+
+    const parsed = Number(cleaned);
+
+    if (isNaN(parsed)) {
+        return 0;
+    }
+
+    return parsed;
+}
+
+function applyOutputFormatting(
+    sheet: ExcelScript.Worksheet,
+    dataRowCount: number,
+    totalRowIndex: number
+) {
+    const usedRange = sheet.getUsedRange();
+
+    if (!usedRange) {
+        return;
+    }
+
+    const oldHeaderColor = "#D9EAF7";
+    const darkHeaderColor = "#1F4E79";
+    const darkTotalColor = "#548235";
+    const visibleFontColor = "#FFFFFF";
+    const usdAccountingFormat =
+        '_-[$$-en-US]* #,##0.00_-;_-[$$-en-US]* (#,##0.00)_-;_-[$$-en-US]* "-"??_-;_-@_-';
+
+    // Center all values.
+    usedRange
+        .getFormat()
+        .setHorizontalAlignment(ExcelScript.HorizontalAlignment.center);
+
+    usedRange
+        .getFormat()
+        .setVerticalAlignment(ExcelScript.VerticalAlignment.center);
+
+    usedRange.getFormat().setWrapText(false);
+
+    // Header formatting.
+    // Header remains on Row 2.
+    const headerRange = sheet.getRangeByIndexes(1, 0, 1, OUTPUT_HEADERS.length);
+    headerRange.getFormat().getFont().setBold(true);
+    headerRange.getFormat().getFont().setColor(visibleFontColor);
+    headerRange.getFormat().getFill().setColor(darkHeaderColor);
+    headerRange.getFormat().setWrapText(true);
+    headerRange
+        .getFormat()
+        .setHorizontalAlignment(ExcelScript.HorizontalAlignment.center);
+    headerRange
+        .getFormat()
+        .setVerticalAlignment(ExcelScript.VerticalAlignment.center);
+
+    // Border header row.
+    applyBorders(headerRange);
+
+    // Apply filter to all output columns.
+    if (dataRowCount > 0) {
+        const filterRange = sheet.getRangeByIndexes(
+            1,
+            0,
+            dataRowCount + 1,
+            OUTPUT_HEADERS.length
+        );
+
+        sheet.getAutoFilter().apply(filterRange);
+    }
+
+    // Data formatting.
+    if (dataRowCount > 0) {
+        const dataRange = sheet.getRangeByIndexes(
+            2,
+            0,
+            dataRowCount,
+            OUTPUT_HEADERS.length
+        );
+
+        dataRange
+            .getFormat()
+            .setHorizontalAlignment(ExcelScript.HorizontalAlignment.center);
+
+        dataRange
+            .getFormat()
+            .setVerticalAlignment(ExcelScript.VerticalAlignment.center);
+
+        // Border data rows only.
+        applyBorders(dataRange);
+
+        // Highlight data values under columns T:W using the old header color.
+        // T:W = zero-based column indexes 19 to 22.
+        const commercialCostColumnsRange = sheet.getRangeByIndexes(
+            2,
+            19,
+            dataRowCount,
+            4
+        );
+
+        commercialCostColumnsRange.getFormat().getFill().setColor(oldHeaderColor);
+
+        // FTEs column: D
+        sheet
+            .getRangeByIndexes(2, 3, dataRowCount, 1)
+            .setNumberFormat("#,##0.00");
+
+        // OT Hours column: M
+        sheet
+            .getRangeByIndexes(2, 12, dataRowCount, 1)
+            .setNumberFormat("#,##0.00");
+
+        // Accounting format for money/rate/cost columns.
+        // E:L = Bare Wage through Loaded Salary
+        sheet
+            .getRangeByIndexes(2, 4, dataRowCount, 8)
+            .setNumberFormat(usdAccountingFormat);
+
+        // N:W = OT Wage through Total Equipment 5 Contract Year
+        sheet
+            .getRangeByIndexes(2, 13, dataRowCount, 10)
+            .setNumberFormat(usdAccountingFormat);
+    }
+
+    // Total row formatting.
+    // Borders are intentionally NOT applied to this row.
+
+    // Full total row range.
+    const totalRange = sheet.getRangeByIndexes(
+        totalRowIndex,
+        0,
+        1,
+        OUTPUT_HEADERS.length
+    );
+
+    // Set base alignment only.
+    totalRange
+        .getFormat()
+        .setHorizontalAlignment(ExcelScript.HorizontalAlignment.center);
+
+    totalRange
+        .getFormat()
+        .setVerticalAlignment(ExcelScript.VerticalAlignment.center);
+
+    // Total row left side: A:L
+    // Excludes M:N.
+    const totalLeftRange = sheet.getRangeByIndexes(
+        totalRowIndex,
+        0,
+        1,
+        12
+    );
+
+    totalLeftRange.getFormat().getFont().setBold(true);
+    totalLeftRange.getFormat().getFont().setItalic(true);
+    totalLeftRange.getFormat().getFont().setColor(visibleFontColor);
+    totalLeftRange.getFormat().getFill().setColor(darkTotalColor);
+
+    // Total row right side: O:W
+    // Excludes M:N.
+    const totalRightRange = sheet.getRangeByIndexes(
+        totalRowIndex,
+        14,
+        1,
+        9
+    );
+
+    totalRightRange.getFormat().getFont().setBold(true);
+    totalRightRange.getFormat().getFont().setItalic(true);
+    totalRightRange.getFormat().getFont().setColor(visibleFontColor);
+    totalRightRange.getFormat().getFill().setColor(darkTotalColor);
+
+    // Override total row T:W highlight.
+    // T:W must match the header/title color.
+    const totalTWRange = sheet.getRangeByIndexes(
+        totalRowIndex,
+        19,
+        1,
+        4
+    );
+
+    totalTWRange.getFormat().getFill().setColor(darkHeaderColor);
+    totalTWRange.getFormat().getFont().setColor(visibleFontColor);
+    totalTWRange.getFormat().getFont().setBold(true);
+    totalTWRange.getFormat().getFont().setItalic(true);
+
+    // Accounting format for G:L.
+    const totalNumericRangeLeft = sheet.getRangeByIndexes(
+        totalRowIndex,
+        6,
+        1,
+        6
+    );
+
+    totalNumericRangeLeft.setNumberFormat(usdAccountingFormat);
+
+    // Accounting format for O:W.
+    const totalNumericRangeRight = sheet.getRangeByIndexes(
+        totalRowIndex,
+        14,
+        1,
+        9
+    );
+
+    totalNumericRangeRight.setNumberFormat(usdAccountingFormat);
+
+    // M:N must stay blank and unformatted.
+    const totalMNRange = sheet.getRangeByIndexes(
+        totalRowIndex,
+        12,
+        1,
+        2
+    );
+
+    totalMNRange.setValues([["", ""]]);
+    totalMNRange.setNumberFormat("General");
+    totalMNRange.getFormat().getFill().clear();
+    totalMNRange.getFormat().getFont().setBold(false);
+    totalMNRange.getFormat().getFont().setItalic(false);
+    totalMNRange.getFormat().getFont().setColor("#000000");
+
+    // Accounting format for numeric total values.
+    // G:W = total values.
+    const totalNumericRange = sheet.getRangeByIndexes(
+        totalRowIndex,
+        6,
+        1,
+        OUTPUT_HEADERS.length - 6
+    );
+
+    totalNumericRange.setNumberFormat(usdAccountingFormat);
+
+    // Keep Row 1 blank.
+    sheet.getRange("A1:W1").clear(ExcelScript.ClearApplyTo.all);
+
+    // Autofit final output.
+    sheet.getUsedRange()?.getFormat().autofitColumns();
+    sheet.getUsedRange()?.getFormat().autofitRows();
+}
+
+function applyBorders(range: ExcelScript.Range) {
+    const borderIndexes = [
+        ExcelScript.BorderIndex.edgeTop,
+        ExcelScript.BorderIndex.edgeBottom,
+        ExcelScript.BorderIndex.edgeLeft,
+        ExcelScript.BorderIndex.edgeRight,
+        ExcelScript.BorderIndex.insideHorizontal,
+        ExcelScript.BorderIndex.insideVertical
+    ];
+
+    borderIndexes.forEach(borderIndex => {
+        const border = range.getFormat().getRangeBorder(borderIndex);
+        border.setStyle(ExcelScript.BorderLineStyle.continuous);
+        border.setWeight(ExcelScript.BorderWeight.thin);
+        border.setColor("#000000");
+    });
+}
